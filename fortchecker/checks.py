@@ -5,11 +5,12 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from tempfile import TemporaryDirectory
 
 SOURCE = "https://onlineservices.epicgames.com/news/introducing-easy-anti-cheat-linux-v2"
 DISCLAIMER = (
     "FortChecker checks local EAC Linux v2 readiness, not whether Fortnite will launch. "
-    "Epic must still verify signing keys and boot attestation. Requirements can change."
+    "Matching a certificate name or TPM event is not Epic verification or attestation."
 )
 
 
@@ -58,8 +59,9 @@ class System:
     def read(self, path, binary=False):
         try:
             with self.path(path).open("rb") as stream:
-                data = stream.read(131072)
-            return data if binary else data.decode("utf-8", errors="replace").strip()
+                if binary:
+                    return stream.read(4096)
+                return stream.read().decode("utf-8", errors="replace").strip()
         except OSError:
             return None
 
@@ -70,27 +72,79 @@ class System:
             return None
 
 
-def signed_code(system):
-    modules = system.entries("/sys/module")
-    unsigned = []
-    if modules is not None:
-        for name in modules:
-            taint = system.read(f"/sys/module/{name}/taint")
-            if taint is not None and "E" in taint:
-                unsigned.append(name)
+# Certificate name rules from Epic's announced list as applied by Bazzite's readiness recipe.
+# These are local compatibility checks, not a cryptographic trust store.
+KNOWN_PUBLISHER = re.compile(
+    r"Canonical Ltd\. Master Certificate Authority|Fedora Secure Boot CA|Universal Blue|"
+    r"Debian Secure Boot CA|openSUSE Secure Boot CA|SUSE Linux Enterprise Secure Boot CA|"
+    r"Rocky Linux Secure Boot Root CA|Microsoft (Corporation )?UEFI CA|AlmaLinux Secure Boot CA"
+)
+
+
+def machine_owner_keys(system):
+    identity = ("mok", "Only well-known Machine Owner Keys")
+    with TemporaryDirectory(prefix="fortchecker-mok-") as exported:
+        keys = system.run("mokutil", "--export", cwd=exported)
+        if keys.returncode != 0:
+            return Result(*identity, "FAIL", "Could not export enrolled MOKs. " + command_details(keys),
+                          "Run on the host with mokutil installed and permission to read EFI variables.")
+        issues = []
+        certs = sorted(Path(exported).glob("MOK-*.der"))
+        for cert in certs:
+            inspected = system.run("openssl", "x509", "-inform", "DER", "-in", str(cert),
+                                   "-noout", "-subject", "-issuer")
+            if inspected.returncode != 0:
+                issues.append(f"{cert.name}: could not read certificate ({command_details(inspected)})")
+            elif not KNOWN_PUBLISHER.search(inspected.stdout):
+                issues.append(f"{cert.name}: {command_details(inspected) or 'no certificate names reported'}")
+    if issues:
+        return Result(*identity, "FAIL", "Not every enrolled MOK could be matched to a well-known publisher.",
+                      "Consult your distribution before changing keys. A key may be required to boot or load drivers.",
+                      "; ".join(issues))
+    return Result(*identity, "PASS", f"No unrecognized publisher names among {len(certs)} enrolled MOKs.")
+
+
+def signed_kernel(system):
+    identity = ("signed_kernel", "Signed kernel")
+    release = system.release
+    candidates = (f"/usr/lib/modules/{release}/vmlinuz", f"/lib/modules/{release}/vmlinuz",
+                  f"/boot/vmlinuz-{release}", f"/boot/vmlinux-{release}")
+    kernel = next((path for path in candidates if system.exists(path)), None)
+    if kernel is None:
+        return Result(*identity, "FAIL", f"Could not find a kernel image for the running release {release}.",
+                      "Check that /boot is mounted and the running kernel is still installed.", ", ".join(candidates))
+    inspected = system.run("sbverify", "--list", str(system.path(kernel)))
+    signatures = command_details(inspected)
+    evidence = f"{kernel}: {signatures}"
+    action = "Use your distribution's signed kernel and make sure sbverify can read the image."
+    if inspected.returncode != 0:
+        return Result(*identity, "FAIL", "Could not inspect kernel signatures. " + signatures, action, evidence)
+    if "subject:" not in signatures:
+        return Result(*identity, "FAIL", "The kernel image has no listed signature certificate.", action, evidence)
+    publisher = KNOWN_PUBLISHER.search(signatures)
+    if not publisher:
+        return Result(*identity, "FAIL", "No listed kernel signature matches a well-known publisher.", action, evidence)
+    return Result(*identity, "PASS", f"Listed kernel signature matches {publisher[0]}.", evidence=evidence)
+
+
+def signed_modules(system, secure_boot_enabled):
+    identity = ("signed_modules", "Signed kernel modules")
+    if not secure_boot_enabled:
+        return Result(*identity, "SKIP", "Secure Boot did not pass; module trust is checked after it is enabled.")
+    modules = [line.split()[0] for line in (system.read("/proc/modules") or "").splitlines() if line.strip()]
+    unsigned = [name for name in modules if "E" in (system.read(f"/sys/module/{name}/taint") or "")]
+    flags = system.read("/proc/sys/kernel/tainted") or ""
     if unsigned:
-        return Result(
-            "signatures", "Signed kernel & drivers", "FAIL",
-            "A loaded driver failed the kernel's signature verification.",
-            "Use drivers signed by a publisher Epic accepts. A personal signing key is not enough.",
-            "Modules with unsigned-module taint (E): " + ", ".join(unsigned),
-        )
-    return Result(
-        "signatures", "Signed kernel & drivers", "UNKNOWN",
-        "Local checks cannot prove that your running kernel and drivers use keys Epic accepts.",
-        "Use your distribution's signed kernel and drivers. Epic must also validate all enrolled MOK keys.",
-        "No unsigned-module taint found." if modules is not None else "Cannot read /sys/module.",
-    )
+        reason = "Loaded modules have unsigned-module taint (E): " + ", ".join(unsigned)
+    elif not re.fullmatch(r"[0-9]+", flags):
+        reason = "Could not read the kernel's taint flags from /proc/sys/kernel/tainted."
+    elif int(flags) & (1 << 13):
+        reason = "An unsigned module was loaded earlier in this boot."
+    else:
+        return Result(*identity, "PASS", "No unsigned-module taint detected.",
+                      evidence=f"Loaded modules listed: {len(modules)}; kernel taint flags: {flags}")
+    return Result(*identity, "FAIL", reason,
+                  "Use trusted, signed modules and reboot to clear taint left by an earlier load.")
 
 
 def tpm(system):
@@ -152,11 +206,15 @@ def measured_boot(system):
     parsed = system.run("tpm2_eventlog", str(system.path(EVENT_LOG)))
     if parsed.returncode != 0:
         details = command_details(parsed)
-        if has_sm3_bank(system.read(EVENT_LOG, binary=True) or b""):
+        header = system.read(EVENT_LOG, binary=True)
+        if header is None:
+            return Result(*identity, "FAIL", "The TPM event log exists but this scan could not read it.",
+                          "Run on the host with permission to read the TPM event log; it may require root.", details)
+        if has_sm3_bank(header):
             return Result(*identity, "FAIL", "The TPM event log parser could not replay the SM3_256 bank.",
                           "Check your distribution's TPM guidance and your firmware's PCR bank settings.", details)
         return Result(*identity, "FAIL", "Could not parse the TPM event log. " + details,
-                      "Check that tpm2_eventlog is installed and can read the log; it may require root.", details)
+                      "Check that tpm2_eventlog is installed and supports your TPM log format.", details)
     match = BOOT_MANAGER_PCR.search(parsed.stdout)
     if match:
         return Result(*identity, "PASS", "The TPM log contains a boot manager measurement.",
@@ -241,25 +299,41 @@ def kexec(system):
 
 
 def bpf(system):
+    identity = ("bpf", "BPF LSM active")
     lsms = system.read("/sys/kernel/security/lsm")
-    if lsms:
-        active = "bpf" in lsms.split(",")
-        return Result("bpf", "BPF security hooks", "PASS" if active else "FAIL",
-                      "The BPF security module is loaded and active." if active else
-                      "The BPF security module is not in the active module list.",
-                      "" if active else "Use a kernel with BPF LSM support and enable it in your distribution's boot settings.",
-                      f"Active security modules: {lsms}")
-    return Result("bpf", "BPF security hooks", "FAIL",
-                  "Could not read the active LSMs from /sys/kernel/security/lsm.",
-                  "Check access to securityfs and your distribution's BPF LSM support.")
+    if not lsms:
+        return Result(*identity, "FAIL", "Could not read the active LSMs from /sys/kernel/security/lsm.",
+                      "Check access to securityfs and your distribution's BPF LSM support.")
+    if "bpf" in lsms.split(","):
+        return Result(*identity, "PASS", "BPF is in the active LSM list.", evidence=lsms)
+    if any(arg.startswith("lsm=") for arg in boot_args(system)):
+        action = "Check your existing lsm= boot setting with your distribution's guidance. Preserve other LSMs."
+    else:
+        action = "Check for a kernel that enables BPF LSM by default. An lsm= override replaces the entire list."
+    return Result(*identity, "FAIL", "BPF is not in the active LSM list.", action, lsms)
 
 
-CHECKS = (signed_code, tpm, secure_boot, measured_boot, iommu, lockdown, kexec, bpf)
+BOOT_CHECKS = (machine_owner_keys, tpm, measured_boot, signed_kernel)
+RUNTIME_CHECKS = (iommu, lockdown, kexec, bpf)
+STANDARD_CHECK_COUNT = len(BOOT_CHECKS) + len(RUNTIME_CHECKS) + 2  # Secure Boot and modules.
+
+
+def scan(system):
+    if hardware_helper(system, "valve-hardware"):
+        yield Result("hardware", "Supported hardware", "FAIL",
+                     "This device's firmware does not fully support Secure Boot according to the host detector.",
+                     "Do not enable it; this can prevent boot. Check with the manufacturer for a firmware update.")
+        return
+    boot = secure_boot(system)
+    yield boot
+    for check in BOOT_CHECKS:
+        yield check(system)
+    yield signed_modules(system, boot.status == "PASS")
+    for check in RUNTIME_CHECKS:
+        yield check(system)
 
 
 def exit_code(results):
-    if any(r.status == "FAIL" for r in results):
-        return 1
-    if not results or any(r.status == "UNKNOWN" for r in results):
+    if not results:
         return 2
-    return 0
+    return int(any(r.status == "FAIL" for r in results))

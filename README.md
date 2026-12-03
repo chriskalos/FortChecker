@@ -1,77 +1,58 @@
 # FortChecker
 
-A colorful, read-only Linux readiness scanner for Epic's announced **Easy Anti-Cheat Linux v2** requirements.
-Python 3.8 or newer. No extra Python packages. The Secure Boot and measured boot checks use `mokutil` and `tpm2_eventlog` (usually from `tpm2-tools`).
+A read-only Linux readiness checker for **Easy Anti-Cheat Linux v2**. It follows the checks in the linked upstream [Bazzite `check-anticheat` recipe](https://github.com/ublue-os/bazzite/blob/main/system_files/desktop/shared/usr/share/ublue-os/just/96-bazzite-anticheat.just) without requiring Bazzite or modifying boot settings.
+
+## Run
+
+You need Python 3.8 or newer and these tools on the host: `mokutil`, `openssl`, `tpm2_eventlog` (usually from `tpm2-tools`), and `sbverify` (usually from `sbsigntools`). No extra Python packages are needed.
 
 ```sh
-python3 -m fortchecker
-# Or, from this directory:
 ./FortChecker
+# Or:
+python3 -m fortchecker
 ```
 
-The terminal display includes a cyan ASCII banner, a live progress bar, and color-coded results.
-Each check includes a plain-English explanation. Failed or uncertain checks include a suggested next step.
-Colors are not required to read the results.
+Bazzite runs its recipe as root. If this scan cannot read protected evidence, such as the TPM event log, rerun it on the gaming system with the same access. From a trusted checkout:
+
+```sh
+sudo ./FortChecker --verbose
+```
+
+FortChecker does not elevate itself, change firmware or boot settings, or access the network. It uses a temporary directory to inspect exported MOK certificates and removes it when done. Never remove signing keys or change boot settings blindly; keep a working recovery entry and check your distribution's instructions.
 
 ## Results
 
-- **PASS**: Local evidence matches this check.
-- **FAIL**: The scan found a problem.
-- **UNKNOWN**: Evidence is missing, restricted, or requires verification by Epic.
+- **PASS**: The local evidence meets the check.
+- **FAIL**: A requirement was not met, or the required evidence could not be read. The check explains which.
+- **SKIP**: The signed-module check is deferred when Secure Boot does not pass, as in Bazzite.
 
-**FortChecker cannot certify Fortnite compatibility.** It does not launch Fortnite or contact Epic.
-The announcement describes planned support, not a guarantee that the game is available for your system.
+| Check | What FortChecker looks for |
+| --- | --- |
+| Secure Boot | `mokutil` reports enabled without disabled shim validation. |
+| Machine Owner Keys | Every enrolled MOK matches a well-known certificate name by subject or issuer. No enrolled MOKs is also valid. |
+| TPM 2.0 | The primary TPM (`tpm0`) reports version 2. |
+| Measured boot | `tpm2_eventlog` parses boot manager events in PCRs 8, 9, 11 or 12. |
+| Signed kernel | `sbverify` lists a signature matching a well-known publisher for the running kernel release. FortChecker looks in the kernel module tree and in `/boot`. |
+| Signed modules | No loaded module or past module load set the unsigned-module taint. |
+| IOMMU | A registered IOMMU, no disabling or passthrough arguments, and both `iommu.passthrough=0` and `intel_iommu=on`, including on AMD. Detected handhelds are exempt. |
+| Lockdown | Exactly `integrity` mode and an explicit `lockdown=integrity` boot argument. |
+| Kexec | Runtime disablement and `sysctl.kernel.kexec_load_disabled=1` on the running command line. |
+| BPF LSM | `bpf` is in the list of active LSMs. |
 
-## Options
+When installed, FortChecker uses Bazzite's hardware detectors, including its early failure for affected Valve firmware. It also honors the recipe's Valve vendor and SMBIOS chassis fallbacks for the IOMMU exemption. On other distributions, missing detectors or nonstandard kernel paths can limit what FortChecker can verify. Containers and VMs may expose incomplete host evidence. An older installed Bazzite recipe may use different rules than the linked upstream version.
+
+**A pass is not Epic attestation or a guarantee that Fortnite will launch.** Like Bazzite, FortChecker matches certificate names and checks TPM events locally; it does not contact Epic or verify that Epic accepts the boot session. See [Epic's EAC Linux v2 announcement](https://onlineservices.epicgames.com/news/introducing-easy-anti-cheat-linux-v2).
+
+## Output and exit codes
 
 ```sh
-python3 -m fortchecker --verbose       # Evidence and requirement source
-python3 -m fortchecker --json          # JSON only, suitable for scripts
-python3 -m fortchecker --no-animation  # Immediate results
-python3 -m fortchecker --no-color      # No colors
-python3 -m fortchecker --help
+./FortChecker --verbose       # Evidence and requirement source
+./FortChecker --json          # JSON only; no colors or animation
+./FortChecker --no-animation
+./FortChecker --no-color      # Also respects NO_COLOR
 ```
 
-Redirected output has no colors or animation. The `NO_COLOR` environment variable also disables colors.
-Exit codes: `0` means local checks passed, `1` means a failure exists, and `2` means an incomplete or unsupported scan.
-A failure takes precedence over unknown results. Argument errors also return `2`.
-
-## What it checks
-
-| Epic requirement | Evidence and limits |
-| --- | --- |
-| Signed kernel and modules | Finds loaded modules with unsigned-module taint. Otherwise UNKNOWN: local inspection cannot prove Epic accepts the keys. |
-| TPM 2.0 | Reads the version of the primary TPM (`tpm0`). |
-| Secure Boot | Uses `mokutil` to check firmware state and detect disabled shim validation. |
-| Measured boot | Parses the primary TPM event log for boot manager events in PCRs 8, 9, 11 or 12. |
-| IOMMU | Checks for a registered IOMMU and the required boot arguments, with an exemption for detected handhelds. |
-| Lockdown integrity mode | Requires active integrity mode and an explicit `lockdown=integrity` boot argument for PASS. |
-| Kexec disabled at boot | Requires both the runtime setting and `sysctl.kernel.kexec_load_disabled=1` on the kernel command line. |
-| BPF LSM active | Checks for `bpf` in the active security module list. |
-
-Signing keys still require evidence that this utility cannot fully verify.
-Even a correctly configured system will retain UNKNOWN results. This is intentional, not a recommendation to keep changing settings.
-
-Epic exempts handhelds from its IOMMU requirement. FortChecker uses the distribution's handheld detector when available, or Valve vendor and SMBIOS chassis information.
-Containers and virtual machines can expose incomplete evidence. Run the checker on the actual gaming system.
-Known container markers trigger a warning, but container detection is not exhaustive.
-
-## Safety
-
-FortChecker reads local files in `/proc`, `/sys`, and container marker locations.
-It does not change firmware, boot options, drivers, or services. It does not request sudo.
-It runs read-only probes for Secure Boot, the TPM event log, and handheld detection. The event log may require a privileged scan.
-
-**Keep a working recovery boot entry before you change system settings.** Incorrect boot settings can prevent startup.
-Use your distribution's instructions rather than generic commands copied from another distribution.
-Review verbose or JSON reports before sharing them. They can include driver names and security configuration details.
-
-## Source
-
-[Introducing Easy Anti-Cheat Linux v2 — Epic Online Services](https://onlineservices.epicgames.com/news/introducing-easy-anti-cheat-linux-v2)
-
-The requirements are built into this version. FortChecker does not refresh them from the internet.
-The source can change. This is an unofficial project with no affiliation to Epic Games.
+Exit codes: `0` for a passing scan, `1` for at least one failure, `2` for unsupported OS or invalid arguments. Unlike Bazzite's recipe, a failed readiness check returns a nonzero exit code so scripts can use it. JSON schema v2 adds `SKIP` and splits the former `signatures` check into `mok`, `signed_kernel`, and `signed_modules`. Review verbose or JSON reports before sharing them; they may include security configuration details.
 
 ## Development
 
@@ -80,5 +61,4 @@ python3 -m unittest discover -s tests
 python3 -m compileall -q fortchecker
 ```
 
-Basic tests use temporary filesystem fixtures, not the host's security settings.
-No build step is required. Commit messages use Conventional Commits.
+The tests use temporary filesystem fixtures and mocked tool responses, not the host's security settings.
