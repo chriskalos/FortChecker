@@ -10,7 +10,10 @@ import textwrap
 import time
 
 from . import __version__
-from .checks import CHECKS, DISCLAIMER, SOURCE, System, exit_code
+from .checks import DISCLAIMER, SOURCE, STANDARD_CHECK_COUNT, System, exit_code, scan
+
+STATUSES = ("PASS", "FAIL", "SKIP")
+SCHEMA_VERSION = 2
 
 
 class Display:
@@ -46,14 +49,14 @@ class Display:
             self.line("// FORTCHECKER", color="1;96")
         self.line("LINUX READINESS SCANNER  /  " + __version__, color="35")
         self.line("=" * (self.width - 2), color="36")
-        self.line("READ ONLY  |  NO SUDO  |  NO NETWORK", color="90")
+        self.line("READ ONLY  |  NO NETWORK", color="90")
         self.line(f"Linux {platform.release()} / {platform.machine()}")
         print()
 
     def progress(self, count):
         if self.animate:
-            bar = "#" * (count * 3) + "." * ((len(CHECKS) - count) * 3)
-            text = f"  [{bar}] {count}/{len(CHECKS)}"
+            bar = "#" * (count * 3) + "." * ((STANDARD_CHECK_COUNT - count) * 3)
+            text = f"  [{bar}] {count}/{STANDARD_CHECK_COUNT}"
             print("\r" + self.ink(text[:self.width], "96"), end="", flush=True)
 
     def finish_progress(self):
@@ -61,36 +64,26 @@ class Display:
             print("\r\033[2K", end="", flush=True)
 
     def report(self, results, elapsed, restricted):
-        failed = sum(r.status == "FAIL" for r in results)
-        unknown = sum(r.status == "UNKNOWN" for r in results)
-        passed = len(results) - failed - unknown
-        if failed:
-            title = "REQUIREMENTS NOT MET"
-            color = "1;91"
-            explanation = "Fix the failed checks first. UNKNOWN checks still need verification."
-        elif unknown:
-            title = "READINESS NOT CONFIRMED"
-            color = "1;93"
-            explanation = "No failures detected, but missing evidence prevents a complete verdict."
+        counts = summarize(results)
+        if counts["FAIL"]:
+            self.line("LOCAL READINESS CHECKS FAILED", color="1;91")
+            explanation = "A failed check can mean a requirement was not met or its evidence could not be read."
         else:
-            title = "LOCAL CHECKS PASSED"
-            color = "1;92"
+            self.line("LOCAL CHECKS PASSED", color="1;92")
             explanation = "These local checks do not guarantee Epic will accept this system."
-        self.line(title, color=color)
-        self.line(f"{passed} PASS  /  {failed} FAIL  /  {unknown} UNKNOWN  [{elapsed:.2f}s]", color="1")
+        self.line("  /  ".join(f"{counts[s]} {s}" for s in STATUSES) + f"  [{elapsed:.2f}s]", color="1")
         self.line(explanation)
-        self.line("PASS = local evidence matches. FAIL = a problem was found. UNKNOWN = not enough proof.")
         if restricted:
             print()
             self.line("NOTE: A container was detected. Results may describe its host or restricted view, not your gaming PC.", color="93")
         print()
         for index, result in enumerate(results, 1):
-            code = {"PASS": "1;92", "FAIL": "1;91", "UNKNOWN": "1;93"}[result.status]
+            code = {"PASS": "1;92", "FAIL": "1;91", "SKIP": "1;93"}[result.status]
             self.line(f"{index:02d}  [{result.status}]  {result.name}", color=code)
             self.line(result.reason, indent="      ")
             if result.action:
                 self.line("Next: " + result.action, indent="      ")
-            if self.verbose:
+            if self.verbose and result.evidence:
                 self.line("Evidence: " + result.evidence, indent="      ", color="90")
             print()
         self.line("-" * (self.width - 2), color="36")
@@ -104,11 +97,15 @@ class Display:
         print()
 
 
+def summarize(results):
+    return {status: sum(r.status == status for r in results) for status in STATUSES}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="fortchecker",
         description="Read-only Linux readiness scan for Epic's announced EAC Linux v2 requirements.",
-        epilog="Exit codes: 0 = local checks passed; 1 = at least one FAIL; 2 = UNKNOWN or unsupported OS.",
+        epilog="Exit codes: 0 = local checks passed; 1 = at least one FAIL; 2 = unsupported OS or invalid arguments.",
     )
     parser.add_argument("--version", action="version", version=f"FortChecker {__version__}")
     parser.add_argument("--json", action="store_true", help="emit JSON only, without colors or animation")
@@ -119,7 +116,7 @@ def main(argv=None):
     if platform.system() != "Linux":
         message = "FortChecker must run on the Linux machine you want to check."
         if args.json:
-            print(json.dumps({"schema_version": 1, "error": message, "checks": [], "exit_code": 2}))
+            print(json.dumps({"schema_version": SCHEMA_VERSION, "error": message, "checks": [], "exit_code": 2}))
         else:
             print(message, file=sys.stderr)
         return 2
@@ -136,8 +133,8 @@ def main(argv=None):
     if not args.json:
         display.header()
         display.progress(0)
-    for check in CHECKS:
-        results.append(check(system))
+    for result in scan(system):
+        results.append(result)
         if not args.json:
             display.progress(len(results))
             if display.animate:
@@ -147,14 +144,13 @@ def main(argv=None):
     code = exit_code(results)
     if args.json:
         print(json.dumps({
-            "schema_version": 1,
+            "schema_version": SCHEMA_VERSION,
             "version": __version__,
             "source": SOURCE,
             "notice": DISCLAIMER,
             "container_detected": container,
             "exit_code": code,
-            "summary": {status: sum(r.status == status for r in results)
-                        for status in ("PASS", "FAIL", "UNKNOWN")},
+            "summary": summarize(results),
             "checks": [r.to_dict() for r in results],
         }, indent=2))
     else:

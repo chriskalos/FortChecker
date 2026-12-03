@@ -5,14 +5,17 @@ Approved direction: Python 3, standard library only; Conventional Commits; basic
 Build a read-only Linux command-line readiness checker based on Epic's EAC Linux v2 announcement:
 https://onlineservices.epicgames.com/news/introducing-easy-anti-cheat-linux-v2
 
-1. Probe the eight published requirements through procfs, sysfs, and UEFI variables.
-2. Keep unavailable evidence UNKNOWN. Never claim local inspection proves Epic attestation or key acceptance.
-3. Show a colorful terminal scan with PASS, FAIL, UNKNOWN, plain-language explanations, and next steps.
-4. Support JSON, verbose evidence, no-color, and no-animation modes. Disable terminal effects when redirected.
-5. Add basic fixture tests and run a local smoke check.
+1. Match the ten local readiness decisions in upstream Bazzite `check-anticheat`, with the same privileged evidence when available.
+2. Use PASS when the check matches, FAIL when it does not or required evidence is unavailable, and SKIP for modules when Secure Boot does not pass.
+3. Keep the terminal and JSON output. Use JSON schema v2 for the new status set and split signing checks.
+4. Test with offline fixtures and compare with the upstream recipe on the same host and at the same privilege level.
 
-Architecture: probes and results in fortchecker/checks.py; rendering and CLI in fortchecker/__main__.py.
-Safety: no writes to system files, no elevation, no external commands, no network access at runtime.
-Commands: python3 -m fortchecker; python3 -m unittest discover -s tests; python3 -m compileall -q fortchecker.
-Limitations: this is a preflight, not Epic's verifier. Boot provenance, approved keys, measured-boot validity,
-and handheld exemptions cannot be certified locally. Containers and virtual machines can expose incomplete host evidence.
+Architecture: probes and results in `fortchecker/checks.py`; rendering and CLI in `fortchecker/__main__.py`.
+Safety: no writes to system settings, automatic elevation, or network access at runtime. MOK exports are temporary. No key deletion or kernel argument changes.
+Limitations: the checks do not replace Epic attestation. Distributions may expose kernel images and hardware detection differently. Containers and VMs may expose incomplete host evidence.
+
+## Why the first implementation differed
+
+FortChecker deliberately left signing, measured boot and kexec undecided even when the host provided enough local evidence for Bazzite's checks. It also read firmware variables without checking shim validation and used IOMMU group types instead of the registered device and boot arguments. Bazzite runs with elevated access and inspects the actual MOKs, kernel signatures, kernel taint and boot manager PCR events before ruling on readiness.
+
+Parity target: [Bazzite's upstream recipe at `67b3e03`](https://github.com/ublue-os/bazzite/blob/67b3e03d7c2b29ca4557f99dd2fec6a6874df413/system_files/desktop/shared/usr/share/ublue-os/just/96-bazzite-anticheat.just). Older installed recipes differ: for example, they may accept IOMMU and kexec without the required boot arguments and accept confidentiality lockdown instead of exactly integrity.
