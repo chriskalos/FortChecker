@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
+import re
 import subprocess
 
 SOURCE = "https://onlineservices.epicgames.com/news/introducing-easy-anti-cheat-linux-v2"
@@ -107,37 +108,61 @@ def tpm(system):
                   "Check firmware settings for TPM 2.0, Intel PTT, or AMD fTPM.")
 
 
+def command_details(completed):
+    return " ".join((completed.stdout + "\n" + completed.stderr).split())
+
+
 def secure_boot(system):
-    base = "/sys/firmware/efi/efivars/"
-    guid = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
-    boot = system.read(base + "SecureBoot-" + guid, binary=True)
-    setup = system.read(base + "SetupMode-" + guid, binary=True)
-    # efivarfs prefixes each value with four attribute bytes.
-    def value(data):
-        return data[4] if data is not None and len(data) == 5 and data[4] in (0, 1) else None
-    enabled, setup_mode = value(boot), value(setup)
-    if enabled == 0 or setup_mode == 1:
-        status, reason = "FAIL", "UEFI Secure Boot is disabled or the firmware is in setup mode."
-        action = "Follow your distribution's Secure Boot guide before changing firmware settings."
-    elif enabled == 1 and setup_mode == 0:
-        status, reason, action = "PASS", "Firmware reports Secure Boot enabled (not setup mode).", ""
+    identity = ("secure_boot", "Secure Boot enabled")
+    state = command_details(system.run("mokutil", "--sb-state"))
+    if "SecureBoot enabled" in state and "validation is disabled" not in state:
+        return Result(*identity, "PASS", "Secure Boot is enabled and shim validation is not disabled.",
+                      evidence=state)
+    if "validation is disabled" in state:
+        reason = "Shim validation is disabled. Firmware Secure Boot alone is not enough."
+    elif "SecureBoot disabled" in state:
+        reason = "Firmware Secure Boot is disabled."
     else:
-        status, reason = "UNKNOWN", "Secure Boot state could not be fully read."
-        action = "Check Secure Boot in firmware settings. UEFI variables may be unavailable or restricted."
-    return Result("secure_boot", "Secure Boot", status, reason, action,
-                  f"SecureBoot={enabled}; SetupMode={setup_mode}. Key acceptance is checked separately.")
+        reason = "mokutil did not report that Secure Boot is enabled. " + state
+    return Result(*identity, "FAIL", reason.strip(),
+                  "Check mokutil and follow your distribution's Secure Boot guide before changing firmware settings.",
+                  state)
+
+
+EVENT_LOG = "/sys/kernel/security/tpm0/binary_bios_measurements"
+BOOT_MANAGER_PCR = re.compile(r"^[ \t]*PCRIndex: (8|9|11|12)$", re.MULTILINE)
+
+
+def has_sm3_bank(header):
+    # A legacy event header precedes the TPM 2.0 Spec ID event and digest algorithm table.
+    if len(header) < 60 or header[32:48] != b"Spec ID Event03\0":
+        return False
+    count = int.from_bytes(header[56:60], "little")
+    end = 60 + 4 * count
+    if end > len(header):
+        return False
+    return any(header[i:i + 2] == b"\x12\0" for i in range(60, end, 4))
 
 
 def measured_boot(system):
-    log = system.read("/sys/kernel/security/tpm0/binary_bios_measurements", binary=True)
-    return Result(
-        "measured_boot", "Measured boot", "UNKNOWN",
-        "A boot measurement log exists, but its validity needs attestation." if log else
-        "Boot measurements could not be confirmed from this session.",
-        "Use a measured-boot-capable bootloader. Epic must verify that measurements match your boot session.",
-        "TPM event log is nonempty; contents not validated." if log else
-        "TPM event log missing, empty, or unreadable; this alone does not prove measured boot is disabled.",
-    )
+    identity = ("measured_boot", "Measured boot")
+    if not system.exists(EVENT_LOG):
+        return Result(*identity, "FAIL", "The primary TPM event log is missing or inaccessible.",
+                      "Check securityfs access and your distribution's measured boot support.", EVENT_LOG)
+    parsed = system.run("tpm2_eventlog", str(system.path(EVENT_LOG)))
+    if parsed.returncode != 0:
+        details = command_details(parsed)
+        if has_sm3_bank(system.read(EVENT_LOG, binary=True) or b""):
+            return Result(*identity, "FAIL", "The TPM event log parser could not replay the SM3_256 bank.",
+                          "Check your distribution's TPM guidance and your firmware's PCR bank settings.", details)
+        return Result(*identity, "FAIL", "Could not parse the TPM event log. " + details,
+                      "Check that tpm2_eventlog is installed and can read the log; it may require root.", details)
+    match = BOOT_MANAGER_PCR.search(parsed.stdout)
+    if match:
+        return Result(*identity, "PASS", "The TPM log contains a boot manager measurement.",
+                      evidence=f"PCR {match[1]}")
+    return Result(*identity, "FAIL", "The log has no boot manager events in PCRs 8, 9, 11 or 12.",
+                  "Check your bootloader's measured boot support.")
 
 
 def boot_args(system):

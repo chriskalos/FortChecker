@@ -4,12 +4,15 @@ import contextlib
 import io
 import json
 from pathlib import Path
+from subprocess import CompletedProcess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from fortchecker.__main__ import main
-from fortchecker.checks import CHECKS, System, bpf, exit_code, iommu, kexec, lockdown, secure_boot, signed_code, tpm
+from fortchecker.checks import (
+    CHECKS, System, bpf, exit_code, iommu, kexec, lockdown, measured_boot, secure_boot, signed_code, tpm,
+)
 
 
 class ChecksTest(unittest.TestCase):
@@ -28,18 +31,52 @@ class ChecksTest(unittest.TestCase):
         results = [check(self.system) for check in CHECKS]
         self.assertEqual(len(results), 8)
         self.assertEqual({r.id for r in results if r.status == "UNKNOWN"},
-                         {"signatures", "secure_boot", "measured_boot"})
+                         {"signatures"})
         self.assertEqual(exit_code(results), 1)
 
-    def test_secure_boot_requires_valid_variables(self):
-        base = "/sys/firmware/efi/efivars/"
-        guid = "-8be4df61-93ca-11d2-aa0d-00e098032b8c"
-        self.put(base + "SecureBoot" + guid, b"\x07\0\0\0\x01")
-        self.assertEqual(secure_boot(self.system).status, "UNKNOWN")
-        self.put(base + "SetupMode" + guid, b"\x07\0\0\0\0")
-        self.assertEqual(secure_boot(self.system).status, "PASS")
-        self.put(base + "SetupMode" + guid, b"\x07\0\0\0\x01")
-        self.assertEqual(secure_boot(self.system).status, "FAIL")
+    def test_secure_boot_uses_shim_validation_state(self):
+        for stdout, stderr, status in (
+            ("SecureBoot enabled\n", "", "PASS"),
+            ("SecureBoot enabled\nSecureBoot validation is disabled in shim\n", "", "FAIL"),
+            ("SecureBoot disabled", "", "FAIL"),
+            ("", "EFI variables are not supported on this system", "FAIL"),
+        ):
+            with self.subTest(stdout=stdout, stderr=stderr), patch.object(self.system, "run") as run:
+                run.return_value = CompletedProcess([], 0 if stdout else 1, stdout, stderr)
+                self.assertEqual(secure_boot(self.system).status, status)
+                run.assert_called_once_with("mokutil", "--sb-state")
+
+    def test_measured_boot_requires_boot_manager_pcr(self):
+        path = "/sys/kernel/security/tpm0/binary_bios_measurements"
+        with patch.object(self.system, "run") as run:
+            self.assertEqual(measured_boot(self.system).status, "FAIL")
+            run.assert_not_called()
+            self.put(path, b"tpm event log")
+            for code, output, status in (
+                (0, "  PCRIndex: 7\n  PCRIndex: 18", "FAIL"),
+                *[(0, f"  PCRIndex: {pcr}\n", "PASS") for pcr in (8, 9, 11, 12)],
+                (1, "  PCRIndex: 8\n", "FAIL"),
+            ):
+                with self.subTest(code=code, output=output):
+                    run.reset_mock()
+                    run.return_value = CompletedProcess([], code, output, "permission denied" if code else "")
+                    result = measured_boot(self.system)
+                    self.assertEqual(result.status, status)
+                    if code:
+                        self.assertIn("permission denied", result.evidence)
+                    run.assert_called_once_with("tpm2_eventlog", str(self.system.path(path)))
+
+    def test_measured_boot_explains_sm3_bank_on_parser_failure(self):
+        path = "/sys/kernel/security/tpm0/binary_bios_measurements"
+        header = bytearray(68)
+        header[32:48] = b"Spec ID Event03\0"
+        header[56:60] = (2).to_bytes(4, "little")
+        header[60:68] = b"\x0b\0\x20\0\x12\0\x20\0"
+        self.put(path, bytes(header))
+        with patch.object(self.system, "run", return_value=CompletedProcess([], 1, "", "parse error")):
+            result = measured_boot(self.system)
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("SM3_256", result.reason)
 
     def test_tpm_and_bpf_positive_and_negative(self):
         self.put("/sys/class/tpm/tpm0/tpm_version_major", "2")

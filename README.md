@@ -1,7 +1,7 @@
 # FortChecker
 
 A colorful, read-only Linux readiness scanner for Epic's announced **Easy Anti-Cheat Linux v2** requirements.
-Python 3.8 or newer. No third-party dependencies. No installation required.
+Python 3.8 or newer. No extra Python packages. The Secure Boot and measured boot checks use `mokutil` and `tpm2_eventlog` (usually from `tpm2-tools`).
 
 ```sh
 python3 -m fortchecker
@@ -42,14 +42,14 @@ A failure takes precedence over unknown results. Argument errors also return `2`
 | --- | --- |
 | Signed kernel and modules | Finds loaded modules with unsigned-module taint. Otherwise UNKNOWN: local inspection cannot prove Epic accepts the keys. |
 | TPM 2.0 | Reads the version of the primary TPM (`tpm0`). |
-| Secure Boot | Reads UEFI SecureBoot and SetupMode variables. Signing-key acceptance remains a separate check. |
-| Measured boot | Looks for the TPM event log. Remains UNKNOWN because log presence does not prove valid boot measurements. |
+| Secure Boot | Uses `mokutil` to check firmware state and detect disabled shim validation. |
+| Measured boot | Parses the primary TPM event log for boot manager events in PCRs 8, 9, 11 or 12. |
 | IOMMU | Checks for a registered IOMMU and the required boot arguments, with an exemption for detected handhelds. |
 | Lockdown integrity mode | Requires active integrity mode and an explicit `lockdown=integrity` boot argument for PASS. |
 | Kexec disabled at boot | Requires both the runtime setting and `sysctl.kernel.kexec_load_disabled=1` on the kernel command line. |
 | BPF LSM active | Checks for `bpf` in the active security module list. |
 
-Signing keys and measured boot require evidence that this utility cannot fully verify.
+Signing keys still require evidence that this utility cannot fully verify.
 Even a correctly configured system will retain UNKNOWN results. This is intentional, not a recommendation to keep changing settings.
 
 Epic exempts handhelds from its IOMMU requirement. FortChecker uses the distribution's handheld detector when available, or Valve vendor and SMBIOS chassis information.
@@ -60,7 +60,7 @@ Known container markers trigger a warning, but container detection is not exhaus
 
 FortChecker reads local files in `/proc`, `/sys`, and container marker locations.
 It does not change firmware, boot options, drivers, or services. It does not request sudo.
-When available, it calls the distribution's read-only handheld detector.
+It runs read-only probes for Secure Boot, the TPM event log, and handheld detection. The event log may require a privileged scan.
 
 **Keep a working recovery boot entry before you change system settings.** Incorrect boot settings can prevent startup.
 Use your distribution's instructions rather than generic commands copied from another distribution.
