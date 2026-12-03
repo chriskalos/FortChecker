@@ -61,4 +61,5 @@ python3 -m unittest discover -s tests
 python3 -m compileall -q fortchecker
 ```
 
-The tests use temporary filesystem fixtures and mocked tool responses, not the host's security settings.
+Basic tests use temporary filesystem fixtures, not the host's security settings.
+No build step is required.
