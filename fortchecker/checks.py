@@ -1,7 +1,9 @@
 """Local evidence only: never substitute heuristics for Epic attestation."""
 
 from dataclasses import asdict, dataclass
+import os
 from pathlib import Path
+import subprocess
 
 SOURCE = "https://onlineservices.epicgames.com/news/introducing-easy-anti-cheat-linux-v2"
 DISCLAIMER = (
@@ -28,10 +30,33 @@ class System:
 
     def __init__(self, root=Path("/")):
         self.root = Path(root)
+        self.release = os.uname().release if self.root == Path("/") else "fixture"
+
+    def path(self, path):
+        return self.root / path.lstrip("/")
+
+    def exists(self, path):
+        try:
+            self.path(path).stat()
+            return True
+        except OSError:
+            return False
+
+    def run(self, *args, cwd=None):
+        if self.root != Path("/"):
+            return subprocess.CompletedProcess(args, 127, "", "No command response in fixture")
+        try:
+            return subprocess.run(
+                args, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
+                encoding="utf-8", errors="replace", timeout=30,
+                env={**os.environ, "LC_ALL": "C"},
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return subprocess.CompletedProcess(args, 1, "", str(error))
 
     def read(self, path, binary=False):
         try:
-            with (self.root / path.lstrip("/")).open("rb") as stream:
+            with self.path(path).open("rb") as stream:
                 data = stream.read(131072)
             return data if binary else data.decode("utf-8", errors="replace").strip()
         except OSError:
@@ -39,7 +64,7 @@ class System:
 
     def entries(self, path):
         try:
-            return sorted(p.name for p in (self.root / path.lstrip("/")).iterdir())
+            return sorted(p.name for p in self.path(path).iterdir())
         except OSError:
             return None
 
@@ -68,19 +93,18 @@ def signed_code(system):
 
 
 def tpm(system):
-    devices = system.entries("/sys/class/tpm")
-    versions = [] if devices is None else [
-        system.read(f"/sys/class/tpm/{device}/tpm_version_major") for device in devices
-    ]
-    if "2" in versions:
-        status, reason, action = "PASS", "Linux detects an enabled TPM 2.0 security device.", ""
-    elif devices == [] or (versions and all(v == "1" for v in versions)):
-        status, reason = "FAIL", "Linux does not expose a TPM 2.0 security device."
-        action = "Check firmware settings for TPM 2.0, Intel PTT, or AMD fTPM. Older hardware may lack it."
+    device = "/sys/class/tpm/tpm0"
+    version = system.read(f"{device}/tpm_version_major")
+    if version == "2":
+        return Result("tpm", "TPM 2.0", "PASS", "The primary TPM reports version 2.0.")
+    if not system.exists(device):
+        reason = "Linux does not expose a primary TPM (tpm0)."
+    elif not version:
+        reason = "The version of the primary TPM could not be read."
     else:
-        status, reason = "UNKNOWN", "The TPM version could not be read."
-        action = "Check your firmware settings and distribution's TPM documentation."
-    return Result("tpm", "TPM 2.0", status, reason, action, f"Reported TPM versions: {versions!r}")
+        reason = f"The primary TPM reports major version {version}, not 2."
+    return Result("tpm", "TPM 2.0", "FAIL", reason,
+                  "Check firmware settings for TPM 2.0, Intel PTT, or AMD fTPM.")
 
 
 def secure_boot(system):
@@ -116,73 +140,93 @@ def measured_boot(system):
     )
 
 
+def boot_args(system):
+    return set((system.read("/proc/cmdline") or "").split())
+
+
+def hardware_helper(system, name):
+    helper = f"/usr/libexec/hwsupport/{name}"
+    return system.exists(helper) and system.run(helper).returncode == 0
+
+
+def handheld(system):
+    return (system.read("/sys/class/dmi/id/sys_vendor") == "Valve" or
+            system.read("/sys/class/dmi/id/chassis_type") in {"30", "31", "32"} or
+            hardware_helper(system, "handheld-hardware"))
+
+
 def iommu(system):
-    groups = system.entries("/sys/kernel/iommu_groups")
-    types = [] if groups is None else [
-        system.read(f"/sys/kernel/iommu_groups/{group}/type") for group in groups
-    ]
-    cmdline = (system.read("/proc/cmdline") or "").split()
-    bypass = {"iommu=pt", "iommu.passthrough=1", "iommu=off", "intel_iommu=off", "amd_iommu=off"}
-    if "identity" in types or bypass.intersection(cmdline):
-        status, reason = "FAIL", "IOMMU passthrough or a disabling boot option was detected."
-        action = "For non-handheld PCs, enable IOMMU in firmware and disable passthrough in boot settings."
+    identity = ("iommu", "IOMMU enabled, passthrough disabled")
+    args = boot_args(system)
+    required = {"iommu.passthrough=0", "intel_iommu=on"}
+    off = args & {"iommu=off", "intel_iommu=off", "amd_iommu=off"}
+    passthrough = args & {"iommu=pt", "amd_iommu=pt", "iommu.passthrough=1"}
+    devices = system.entries("/sys/class/iommu")
+    if handheld(system):
+        return Result(*identity, "PASS", "IOMMU boot settings are not required on handheld devices.")
+    if off:
+        reason = "An IOMMU boot argument disables it: " + ", ".join(sorted(off))
+    elif not devices:
+        reason = "Linux did not expose a device in /sys/class/iommu. Check IOMMU (VT-d or AMD-Vi) in firmware."
+    elif not passthrough and required <= args:
+        return Result(*identity, "PASS", "Linux exposes an IOMMU and both required boot arguments are set.",
+                      evidence=", ".join(devices))
+    elif passthrough:
+        reason = "An IOMMU boot argument enables passthrough: " + ", ".join(sorted(passthrough))
     else:
-        status, reason = "UNKNOWN", "Full IOMMU protection could not be established."
-        if types and all(t in ("DMA", "DMA-FQ") for t in types):
-            reason = "Visible IOMMU groups use translation, but full device protection is not proven."
-        action = "For non-handheld PCs, check your distribution's IOMMU guide; groups alone do not prove full protection."
-    return Result("iommu", "Device memory protection (IOMMU)", status, reason, action,
-                  f"Group types: {types!r}. Epic exempts handhelds from this requirement; no exemption assumed.")
+        reason = "Required boot arguments missing: " + ", ".join(sorted(required - args))
+    return Result(*identity, "FAIL", reason,
+                  "Follow your distribution's IOMMU guide; do not remove hardware workarounds blindly.")
 
 
 def lockdown(system):
-    state = system.read("/sys/kernel/security/lockdown")
-    cmdline = (system.read("/proc/cmdline") or "").split()
-    if state and "[none]" in state:
-        status, reason = "FAIL", "Kernel lockdown is off."
-        action = "Use your distribution's instructions to enable lockdown integrity mode at boot."
-    elif state and "[integrity]" in state and "lockdown=integrity" in cmdline:
-        status, reason, action = "PASS", "Integrity lockdown is active and explicitly requested at boot.", ""
+    identity = ("lockdown", "Kernel lockdown integrity mode")
+    state = system.read("/sys/kernel/security/lockdown") or ""
+    requested = "lockdown=integrity" in boot_args(system)
+    evidence = f"Active modes: {state or 'unavailable'}; lockdown=integrity present: {requested}"
+    if "[integrity]" in state and requested:
+        return Result(*identity, "PASS", "Integrity lockdown is active and requested at boot.", evidence=evidence)
+    if "[integrity]" in state:
+        reason = "Integrity lockdown is active, but lockdown=integrity is missing from the command line."
+    elif "[confidentiality]" in state:
+        reason = "Confidentiality lockdown is active; EAC requires exactly integrity mode."
+    elif "[none]" in state:
+        reason = "Kernel lockdown is off."
     else:
-        status, reason = "UNKNOWN", "Explicit integrity lockdown at boot could not be confirmed."
-        if state and "[confidentiality]" in state:
-            reason = "Stricter confidentiality lockdown is active; Epic's acceptance is not established here."
-        elif state and "[integrity]" in state:
-            reason = "Integrity lockdown is active, but an explicit boot setting was not found."
-        action = "Check your distribution's boot settings. Epic specifies explicit integrity lockdown at boot."
-    return Result("lockdown", "Kernel lockdown", status, reason, action,
-                  f"Lockdown: {state!r}; lockdown boot options: {[v for v in cmdline if v.startswith('lockdown=')]}")
+        reason = "Could not read the active kernel lockdown mode."
+    action = ("Hold off on changing lockdown on handhelds; it can break power controls." if handheld(system) else
+              "Set up Secure Boot first, then consult your distribution's lockdown instructions.")
+    return Result(*identity, "FAIL", reason, action, evidence)
 
 
 def kexec(system):
+    identity = ("kexec", "Kexec disabled")
+    arg = "sysctl.kernel.kexec_load_disabled=1"
     value = system.read("/proc/sys/kernel/kexec_load_disabled")
-    if value == "0":
-        return Result("kexec", "Kernel replacement (kexec)", "FAIL",
-                      "The running kernel still allows loading a replacement kernel.",
-                      "Follow your distribution's guide to disable kexec at boot, then reboot and check again.",
-                      "kernel.kexec_load_disabled=0")
-    return Result(
-        "kexec", "Kernel replacement (kexec)", "UNKNOWN",
-        "Kexec is disabled now, but local inspection cannot prove it was disabled at boot." if value == "1" else
-        "The kexec setting is unavailable; kexec may be absent or access may be restricted.",
-        "Epic requires kexec disabled at boot. Changing the running setting alone does not prove compliance.",
-        f"kernel.kexec_load_disabled={value!r}",
-    )
+    if value == "1" and arg in boot_args(system):
+        return Result(*identity, "PASS", "Kexec is disabled and the required boot argument is present.")
+    if not value:
+        reason = "The required kexec_load_disabled sysctl is missing or unreadable."
+    elif value == "1":
+        reason = f"Kexec is disabled now, but {arg} is missing from the command line."
+    else:
+        reason = f"Kexec is not disabled (kexec_load_disabled={value})."
+    return Result(*identity, "FAIL", reason,
+                  f"Check your distribution's kernel support and boot settings for {arg}.")
 
 
 def bpf(system):
     lsms = system.read("/sys/kernel/security/lsm")
     if lsms:
-        active = "bpf" in [name.strip() for name in lsms.split(",")]
+        active = "bpf" in lsms.split(",")
         return Result("bpf", "BPF security hooks", "PASS" if active else "FAIL",
                       "The BPF security module is loaded and active." if active else
                       "The BPF security module is not in the active module list.",
                       "" if active else "Use a kernel with BPF LSM support and enable it in your distribution's boot settings.",
                       f"Active security modules: {lsms}")
-    return Result("bpf", "BPF security hooks", "UNKNOWN",
-                  "The active security module list could not be read.",
-                  "Check your distribution's BPF LSM support. A missing list does not prove BPF is disabled.",
-                  "/sys/kernel/security/lsm is empty or unreadable.")
+    return Result("bpf", "BPF security hooks", "FAIL",
+                  "Could not read the active LSMs from /sys/kernel/security/lsm.",
+                  "Check access to securityfs and your distribution's BPF LSM support.")
 
 
 CHECKS = (signed_code, tpm, secure_boot, measured_boot, iommu, lockdown, kexec, bpf)

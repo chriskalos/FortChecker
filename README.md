@@ -41,26 +41,26 @@ A failure takes precedence over unknown results. Argument errors also return `2`
 | Epic requirement | Evidence and limits |
 | --- | --- |
 | Signed kernel and modules | Finds loaded modules with unsigned-module taint. Otherwise UNKNOWN: local inspection cannot prove Epic accepts the keys. |
-| TPM 2.0 | Reads the TPM version exposed by Linux. |
+| TPM 2.0 | Reads the version of the primary TPM (`tpm0`). |
 | Secure Boot | Reads UEFI SecureBoot and SetupMode variables. Signing-key acceptance remains a separate check. |
 | Measured boot | Looks for the TPM event log. Remains UNKNOWN because log presence does not prove valid boot measurements. |
-| IOMMU | Detects identity domains and disabling or passthrough boot options. Translation alone cannot prove complete device protection. |
+| IOMMU | Checks for a registered IOMMU and the required boot arguments, with an exemption for detected handhelds. |
 | Lockdown integrity mode | Requires active integrity mode and an explicit `lockdown=integrity` boot argument for PASS. |
-| Kexec disabled at boot | Detects whether the kernel permits replacement. Runtime disablement alone cannot prove disablement at boot. |
+| Kexec disabled at boot | Requires both the runtime setting and `sysctl.kernel.kexec_load_disabled=1` on the kernel command line. |
 | BPF LSM active | Checks for `bpf` in the active security module list. |
 
-Signing keys, measured boot, and boot-time kexec disablement require evidence that this utility cannot fully verify.
+Signing keys and measured boot require evidence that this utility cannot fully verify.
 Even a correctly configured system will retain UNKNOWN results. This is intentional, not a recommendation to keep changing settings.
 
-Epic exempts handhelds from its IOMMU requirement. FortChecker does not guess whether a machine qualifies.
+Epic exempts handhelds from its IOMMU requirement. FortChecker uses the distribution's handheld detector when available, or Valve vendor and SMBIOS chassis information.
 Containers and virtual machines can expose incomplete evidence. Run the checker on the actual gaming system.
 Known container markers trigger a warning, but container detection is not exhaustive.
 
 ## Safety
 
 FortChecker reads local files in `/proc`, `/sys`, and container marker locations.
-It does not change firmware, boot options, drivers, or services. It does not request sudo or run external commands.
-Unavailable files produce UNKNOWN unless other evidence identifies a failure.
+It does not change firmware, boot options, drivers, or services. It does not request sudo.
+When available, it calls the distribution's read-only handheld detector.
 
 **Keep a working recovery boot entry before you change system settings.** Incorrect boot settings can prevent startup.
 Use your distribution's instructions rather than generic commands copied from another distribution.
